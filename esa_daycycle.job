@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# ESA 每日定时作业：07:30 由 cron 提交，21:00 由 cron 优雅关停。
+# 只在 gpu41 上运行 —— choud-mgt-09 上的入站隧道 (ssh -L 127.0.0.1:51024) 固定指向该节点。
+#SBATCH --job-name=esa-daycycle
+#SBATCH --partition=gre
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --gres=gpu:8
+#SBATCH --mem=64G
+#SBATCH --time=14:00:00
+#SBATCH --nodelist=gpu41
+#SBATCH --output=/remote_dir/home/chenxuzhao/esa/logs/daycycle-%j.log
+
+# run.sh 负责设置 conda 环境与 ESA_ENV_FILE=.env.full-rag，并 exec run_esa_stack.sh。
+# run_esa_stack.sh 自带 trap cleanup EXIT INT TERM，收到 SIGTERM 会优雅关停全部服务。
+exec /remote_dir/home/chenxuzhao/esa/run.sh

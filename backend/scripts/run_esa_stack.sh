@@ -3,6 +3,9 @@
 set -Eeuo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [[ ! -d "$PROJECT_ROOT/backend" && -d /remote_dir/home/chenxuzhao/esa/backend ]]; then
+    PROJECT_ROOT=/remote_dir/home/chenxuzhao/esa
+fi
 cd "$PROJECT_ROOT"
 
 esa_env_override="${ESA_ENV_FILE:-}"
@@ -21,6 +24,86 @@ if [[ -n "$esa_env_override" ]]; then
     # shellcheck disable=SC1090
     source "$esa_env_override"
     set +a
+fi
+
+staged_conda_root=''
+cleanup_staged_conda() {
+    local root="$staged_conda_root"
+    staged_conda_root=''
+    if [[ -n "$root" && "$(basename "$root")" == \
+        "esa-stack-${USER:-chenxuzhao}-${SLURM_JOB_ID:-}" ]]; then
+        rm -rf "$root"
+    fi
+}
+trap cleanup_staged_conda EXIT INT TERM
+
+stage_esa_conda_env() {
+    local archive checksum_file zstd_bin scratch_base candidate available_kb
+    archive="${ESA_CONDA_ENV_ARCHIVE:-/remote_dir/home/chenxuzhao/esa-runtime/esa-env.tar.zst}"
+    checksum_file="${archive}.sha256"
+    zstd_bin="${ZSTD_BIN:-/persist_data/apps/miniconda3/bin/zstd}"
+
+    [[ -r "$archive" ]] || {
+        echo "ERROR: ESA Conda archive is unavailable: $archive" >&2
+        return 1
+    }
+    [[ -r "$checksum_file" ]] || {
+        echo "ERROR: ESA Conda checksum is unavailable: $checksum_file" >&2
+        return 1
+    }
+    [[ -x "$zstd_bin" ]] || {
+        echo "ERROR: zstd is unavailable: $zstd_bin" >&2
+        return 1
+    }
+
+    for candidate in "${ESA_NODE_SCRATCH:-}" "${SLURM_TMPDIR:-}" /dev/shm /tmp; do
+        [[ -n "$candidate" ]] || continue
+        mkdir -p "$candidate" 2>/dev/null || continue
+        available_kb="$(df -Pk "$candidate" | awk 'NR == 2 {print $4}')"
+        if [[ "$available_kb" =~ ^[0-9]+$ ]] && (( available_kb >= 14 * 1024 * 1024 )); then
+            scratch_base="$candidate"
+            break
+        fi
+    done
+    [[ -n "${scratch_base:-}" ]] || {
+        echo "ERROR: no node-local scratch has at least 14 GiB free" >&2
+        return 1
+    }
+
+    staged_conda_root="$scratch_base/esa-stack-${USER:-chenxuzhao}-${SLURM_JOB_ID}"
+    export SLURM_TMPDIR="${SLURM_TMPDIR:-$staged_conda_root/tmp}"
+    export PERSONAL_KB_TEMP_ROOT="${PERSONAL_KB_TEMP_ROOT:-$SLURM_TMPDIR/esa-personal-kb}"
+
+    (cd "$(dirname "$archive")" && sha256sum -c "$(basename "$checksum_file")")
+    mkdir -p "$staged_conda_root/env"
+    chmod 700 "$staged_conda_root"
+    local stage_started=$SECONDS
+    tar -I "$zstd_bin -d" -xf "$archive" -C "$staged_conda_root/env"
+    echo "ESA Conda environment staged in $((SECONDS - stage_started))s"
+
+    mkdir -p "$SLURM_TMPDIR" "$PERSONAL_KB_TEMP_ROOT"
+    chmod 700 "$SLURM_TMPDIR" "$PERSONAL_KB_TEMP_ROOT"
+    export CONDA_PREFIX="$staged_conda_root/env/esa"
+    export PATH="$CONDA_PREFIX/bin:$PATH"
+    export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    ESA_CONDA_ENV=''
+    ESA_CONDA_SH=''
+}
+
+if [[ -n "${SLURM_JOB_ID:-}" && "${ESA_CONDA_STAGE_MODE:-archive}" == "archive" ]]; then
+    stage_esa_conda_env
+    case "${ESA_CONDA_STAGE_ONLY:-0}" in
+        1|true|TRUE|yes|YES|on|ON)
+            cd "$PROJECT_ROOT"
+            PYTHONPATH="$PROJECT_ROOT" python -c '
+import fastapi, torch, vllm
+from backend.core.utils.config import validate_startup_config
+validate_startup_config()
+print("ESA_CONDA_STAGE_ONLY_OK", torch.__version__, fastapi.__version__, vllm.__version__)
+'
+            exit 0
+            ;;
+    esac
 fi
 
 if type module >/dev/null 2>&1; then
@@ -272,6 +355,7 @@ cleanup() {
             wait "$pid" 2>/dev/null || true
         fi
     done
+    cleanup_staged_conda
 }
 trap cleanup EXIT INT TERM
 
